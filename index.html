@@ -1,0 +1,418 @@
+
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>스마트 전자 칠판</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase Configuration
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'smart-chalkboard-v1';
+
+        // State Management
+        let user = null;
+        let mode = 'pen'; // 'pen', 'eraser', 'text'
+        let color = '#ffffff';
+        let lineWidth = 5;
+        let isDrawing = false;
+        let lastX = 0;
+        let lastY = 0;
+        let textItems = [];
+        let canvas, ctx;
+
+        const init = async () => {
+            canvas = document.getElementById('boardCanvas');
+            ctx = canvas.getContext('2d');
+            
+            resizeCanvas();
+
+            const container = document.getElementById('canvas-container');
+            container.addEventListener('mousedown', startDrawing);
+            window.addEventListener('mousemove', draw);
+            window.addEventListener('mouseup', stopDrawing);
+
+            // 터치 지원
+            container.addEventListener('touchstart', (e) => {
+                e.preventDefault();
+                const touch = e.touches[0];
+                const rect = canvas.getBoundingClientRect();
+                startDrawing({ 
+                    offsetX: touch.clientX - rect.left, 
+                    offsetY: touch.clientY - rect.top 
+                });
+            }, { passive: false });
+
+            container.addEventListener('touchmove', (e) => {
+                e.preventDefault();
+                const touch = e.touches[0];
+                const rect = canvas.getBoundingClientRect();
+                draw({ 
+                    offsetX: touch.clientX - rect.left, 
+                    offsetY: touch.clientY - rect.top 
+                });
+            }, { passive: false });
+
+            container.addEventListener('touchend', stopDrawing);
+            window.addEventListener('resize', debounce(resizeCanvas, 200));
+
+            const initAuth = async () => {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            };
+            await initAuth();
+            onAuthStateChanged(auth, (u) => {
+                user = u;
+                if (user) subscribeToData();
+            });
+
+            lucide.createIcons();
+        };
+
+        function debounce(func, timeout = 300) {
+            let timer;
+            return (...args) => {
+                clearTimeout(timer);
+                timer = setTimeout(() => { func.apply(this, args); }, timeout);
+            };
+        }
+
+        function resizeCanvas() {
+            const container = canvas.parentElement;
+            const tempImage = canvas.toDataURL();
+            
+            canvas.width = container.clientWidth;
+            canvas.height = container.clientHeight;
+            
+            const img = new Image();
+            img.onload = () => {
+                ctx.drawImage(img, 0, 0);
+                setContextStyle();
+            };
+            img.src = tempImage;
+            
+            setContextStyle();
+            renderTextItems();
+        }
+
+        function setContextStyle() {
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            // 지우개 모드일 때는 destination-out (투명하게 깎아냄)
+            if (mode === 'eraser') {
+                ctx.globalCompositeOperation = 'destination-out';
+            } else {
+                ctx.globalCompositeOperation = 'source-over';
+                ctx.strokeStyle = color;
+            }
+            ctx.lineWidth = lineWidth;
+        }
+
+        function startDrawing(e) {
+            if (mode === 'text') {
+                addTextInput(e.offsetX, e.offsetY);
+                return;
+            }
+            isDrawing = true;
+            [lastX, lastY] = [e.offsetX, e.offsetY];
+            
+            ctx.beginPath();
+            ctx.moveTo(lastX, lastY);
+            ctx.lineTo(e.offsetX, e.offsetY);
+            ctx.stroke();
+        }
+
+        function draw(e) {
+            if (!isDrawing || mode === 'text') return;
+            
+            let x = e.offsetX;
+            let y = e.offsetY;
+            
+            if (x === undefined) {
+                const rect = canvas.getBoundingClientRect();
+                x = e.clientX - rect.left;
+                y = e.clientY - rect.top;
+            }
+
+            ctx.beginPath();
+            ctx.moveTo(lastX, lastY);
+            ctx.lineTo(x, y);
+            ctx.stroke();
+            
+            [lastX, lastY] = [x, y];
+        }
+
+        function stopDrawing() {
+            if (isDrawing) {
+                isDrawing = false;
+                saveToCloud();
+            }
+        }
+
+        function addTextInput(x, y) {
+            const existing = document.querySelector('.temp-input');
+            if (existing) existing.remove();
+
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'temp-input absolute bg-white/10 border-b-2 border-yellow-400 text-white outline-none p-1 font-bold z-50';
+            input.style.left = `${x}px`;
+            input.style.top = `${y}px`;
+            input.style.fontSize = `${lineWidth * 2 + 16}px`;
+            input.style.color = color;
+            
+            document.getElementById('canvas-container').appendChild(input);
+            setTimeout(() => input.focus(), 10);
+
+            const commitText = () => {
+                if (input.value.trim() !== "") {
+                    textItems.push({
+                        x, y, 
+                        text: input.value, 
+                        color, 
+                        size: lineWidth * 2 + 16 
+                    });
+                    renderTextItems();
+                    saveToCloud();
+                }
+                input.remove();
+            };
+
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') commitText();
+                if (e.key === 'Escape') input.remove();
+            });
+            input.addEventListener('blur', commitText);
+        }
+
+        function renderTextItems() {
+            const container = document.getElementById('text-layer');
+            container.innerHTML = '';
+            textItems.forEach((item, index) => {
+                const div = document.createElement('div');
+                div.className = 'absolute font-bold whitespace-nowrap cursor-pointer hover:bg-white/10 rounded px-1 group pointer-events-auto';
+                div.style.left = `${item.x}px`;
+                div.style.top = `${item.y}px`;
+                div.style.color = item.color;
+                div.style.fontSize = `${item.size}px`;
+                div.innerText = item.text;
+                
+                const del = document.createElement('span');
+                del.className = 'hidden group-hover:inline-block ml-2 text-xs bg-red-500 text-white rounded-full w-6 h-6 text-center leading-6 align-middle shadow-lg';
+                del.innerHTML = '&times;';
+                del.onclick = (e) => {
+                    e.stopPropagation();
+                    textItems.splice(index, 1);
+                    renderTextItems();
+                    saveToCloud();
+                };
+                div.appendChild(del);
+                container.appendChild(div);
+            });
+        }
+
+        let saveTimeout;
+        async function saveToCloud() {
+            if (!user) return;
+            clearTimeout(saveTimeout);
+            saveTimeout = setTimeout(async () => {
+                try {
+                    const drawingData = canvas.toDataURL('image/webp', 0.5);
+                    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'boardState');
+                    await setDoc(docRef, {
+                        drawing: drawingData,
+                        textItems: textItems,
+                        updatedAt: Date.now()
+                    });
+                } catch (error) {
+                    console.error("저장 실패:", error);
+                }
+            }, 1000);
+        }
+
+        function subscribeToData() {
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'boardState');
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    textItems = data.textItems || [];
+                    renderTextItems();
+
+                    if (data.drawing) {
+                        const img = new Image();
+                        img.onload = () => {
+                            ctx.clearRect(0, 0, canvas.width, canvas.height);
+                            ctx.drawImage(img, 0, 0);
+                        };
+                        img.src = data.drawing;
+                    }
+                }
+            }, (err) => console.error(err));
+        }
+
+        window.setMode = (m) => {
+            mode = m;
+            document.querySelectorAll('.mode-btn').forEach(btn => {
+                btn.classList.replace('bg-blue-600', 'bg-gray-700');
+                btn.classList.replace('bg-red-600', 'bg-gray-700');
+                btn.classList.replace('text-white', 'text-gray-300');
+            });
+            const activeBtn = document.getElementById(`${m}Btn`);
+            const activeColor = m === 'eraser' ? 'bg-red-600' : 'bg-blue-600';
+            activeBtn.classList.replace('bg-gray-700', activeColor);
+            activeBtn.classList.replace('text-gray-300', 'text-white');
+            setContextStyle();
+        };
+
+        window.setColor = (c, el) => {
+            color = c;
+            // 색상을 선택하면 자동으로 펜 모드로 전환
+            if (mode === 'eraser') setMode('pen');
+            document.querySelectorAll('.color-btn').forEach(btn => btn.classList.remove('ring-4', 'ring-white'));
+            el.classList.add('ring-4', 'ring-white');
+            setContextStyle();
+        };
+
+        window.updateWidth = (val) => {
+            lineWidth = parseInt(val);
+            document.getElementById('widthValue').innerText = val;
+            setContextStyle();
+        };
+
+        window.clearAll = () => {
+            const modal = document.createElement('div');
+            modal.className = 'fixed inset-0 bg-black/60 flex items-center justify-center z-[100] p-4';
+            modal.innerHTML = `
+                <div class="bg-gray-800 p-8 rounded-2xl border border-gray-700 text-center shadow-2xl max-w-sm w-full">
+                    <p class="text-white text-xl font-bold mb-6">칠판의 모든 내용을<br>지우시겠습니까?</p>
+                    <div class="flex gap-4 justify-center">
+                        <button id="cancelBtn" class="flex-1 px-6 py-3 bg-gray-600 text-white rounded-xl font-bold text-lg">취소</button>
+                        <button id="confirmBtn" class="flex-1 px-6 py-3 bg-red-600 text-white rounded-xl font-bold text-lg">전체 삭제</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(modal);
+            
+            modal.querySelector('#cancelBtn').onclick = () => modal.remove();
+            modal.querySelector('#confirmBtn').onclick = () => {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                textItems = [];
+                renderTextItems();
+                saveToCloud();
+                modal.remove();
+            };
+        };
+
+        window.onload = init;
+    </script>
+    <style>
+        body {
+            background-color: #0f172a;
+            overflow: hidden;
+            touch-action: none;
+        }
+        .chalkboard-texture {
+            background-color: #1e3a3a;
+            background-image: 
+                radial-gradient(circle at 50% 50%, rgba(255,255,255,0.03) 0%, transparent 80%),
+                repeating-linear-gradient(45deg, rgba(255,255,255,0.01) 0px, rgba(255,255,255,0.01) 1px, transparent 1px, transparent 10px);
+        }
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            height: 24px;
+            width: 24px;
+            border-radius: 50%;
+            background: #3b82f6;
+            cursor: pointer;
+            border: 2px solid white;
+        }
+    </style>
+</head>
+<body class="h-screen flex flex-col font-sans select-none">
+
+    <!-- Header Toolbar -->
+    <header class="bg-gray-900 text-white p-4 shadow-2xl flex flex-wrap justify-between items-center z-[60] gap-4">
+        <div class="flex items-center gap-4">
+            <div class="bg-emerald-600 p-2 rounded-lg">
+                <i data-lucide="presentation" class="w-8 h-8"></i>
+            </div>
+            <div class="hidden sm:block">
+                <h1 class="text-xl font-bold leading-none">스마트 전자 칠판</h1>
+                <p class="text-[10px] text-emerald-400 mt-1 uppercase tracking-widest font-bold">Digital Chalkboard</p>
+            </div>
+        </div>
+
+        <div class="flex items-center flex-wrap gap-4 sm:gap-6">
+            <!-- Mode Selector (Updated with Eraser) -->
+            <div class="flex bg-gray-800 rounded-xl p-1.5 gap-1.5 shadow-inner">
+                <button id="penBtn" onclick="setMode('pen')" class="mode-btn px-4 sm:px-6 py-2 rounded-lg flex items-center gap-2 bg-blue-600 text-white transition-all font-bold text-lg">
+                    <i data-lucide="pencil" class="w-5 h-5"></i> 펜
+                </button>
+                <button id="eraserBtn" onclick="setMode('eraser')" class="mode-btn px-4 sm:px-6 py-2 rounded-lg flex items-center gap-2 bg-gray-700 text-gray-300 transition-all font-bold text-lg">
+                    <i data-lucide="eraser" class="w-5 h-5"></i> 지우개
+                </button>
+                <button id="textBtn" onclick="setMode('text')" class="mode-btn px-4 sm:px-6 py-2 rounded-lg flex items-center gap-2 bg-gray-700 text-gray-300 transition-all font-bold text-lg">
+                    <i data-lucide="type" class="w-5 h-5"></i> 타이핑
+                </button>
+            </div>
+
+            <!-- Color Palette -->
+            <div class="flex items-center gap-2 sm:gap-3 bg-gray-800 px-3 py-2 rounded-xl shadow-inner">
+                <button onclick="setColor('#ffffff', this)" class="color-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-white ring-4 ring-white" title="흰색"></button>
+                <button onclick="setColor('#ef4444', this)" class="color-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-red-500 transition-transform hover:scale-110 shadow-md" title="빨간색"></button>
+                <button onclick="setColor('#fbbf24', this)" class="color-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-yellow-400 transition-transform hover:scale-110 shadow-md" title="노란색"></button>
+                <button onclick="setColor('#3b82f6', this)" class="color-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-blue-500 transition-transform hover:scale-110 shadow-md" title="파란색"></button>
+                <button onclick="setColor('#10b981', this)" class="color-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-emerald-500 transition-transform hover:scale-110 shadow-md" title="초록색"></button>
+            </div>
+
+            <!-- Width Slider -->
+            <div class="flex items-center gap-4 bg-gray-800 px-5 py-2 rounded-xl shadow-inner">
+                <span class="text-xs font-bold text-gray-400 uppercase">굵기</span>
+                <input type="range" min="2" max="100" value="5" oninput="updateWidth(this.value)" class="w-24 sm:w-32 h-1.5 bg-gray-700 rounded-lg appearance-none cursor-pointer">
+                <span id="widthValue" class="text-lg font-mono font-bold text-blue-400 w-8 text-center">5</span>
+            </div>
+
+            <button onclick="clearAll()" class="bg-gray-700 hover:bg-red-600 px-4 sm:px-6 py-2 rounded-xl flex items-center gap-2 font-bold text-lg transition-all group shadow-md text-gray-300 hover:text-white">
+                <i data-lucide="trash-2" class="w-5 h-5 group-hover:animate-bounce"></i> 지우기
+            </button>
+        </div>
+    </header>
+
+    <!-- Main Board Area -->
+    <main class="flex-grow relative overflow-hidden chalkboard-texture" id="canvas-container">
+        <!-- Drawing Canvas -->
+        <canvas id="boardCanvas" class="absolute inset-0 z-0"></canvas>
+        
+        <!-- Text Items Layer -->
+        <div id="text-layer" class="absolute inset-0 pointer-events-none z-10"></div>
+        
+        <!-- Status & Help -->
+        <div class="absolute bottom-6 right-6 flex flex-col items-end gap-3 z-[70]">
+            <div class="flex items-center gap-2 bg-black/60 backdrop-blur-md px-4 py-2 rounded-full text-white text-xs shadow-xl border border-white/10">
+                <div class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></div>
+                클라우드 자동 저장 중
+            </div>
+        </div>
+        
+        <div class="absolute bottom-6 left-6 flex flex-col gap-1 text-white/30 text-xs z-[70] pointer-events-none">
+            <p>• 펜/지우개: 드래그하여 사용</p>
+            <p>• 타이핑: 원하는 위치 클릭 후 입력 (엔터로 완료)</p>
+            <p>• 텍스트 삭제: 타이핑 모드에서 글자 위 ✕ 클릭</p>
+        </div>
+    </main>
+
+</body>
+</html>
